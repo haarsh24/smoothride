@@ -1,0 +1,10 @@
+{
+  "name": "Slow Roads Cyber Drive",
+  "description": "A soothing low-poly endless journey in a Tesla Cybertruck controlled by webcam hand steering.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
