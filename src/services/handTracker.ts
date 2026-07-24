@@ -29,6 +29,19 @@ export class HandTrackerService {
   private smoothedThrottle: number = 0.7;
   private readonly wheelSmoothingAlpha: number = 0.25;
 
+  private calibrationBaselineDistance: number = 0.35;
+  private lastHandDistance: number = 0.35;
+
+  public getLastHandDistance(): number {
+    return this.lastHandDistance;
+  }
+
+  public setCalibrationBaseline(distance: number) {
+    if (distance > 0.05) {
+      this.calibrationBaselineDistance = distance;
+    }
+  }
+
   public async initialize(): Promise<boolean> {
     try {
       const vision = await FilesetResolver.forVisionTasks(
@@ -273,6 +286,9 @@ export class HandTrackerService {
     const dx = pRight.x - pLeft.x;
     const dy = pRight.y - pLeft.y; // positive dy = right hand lower = steering right
 
+    const handDist = Math.hypot(dx, dy);
+    this.lastHandDistance = handDist;
+
     const rawWheelAngleRad = Math.atan2(dy, dx);
     const rawWheelAngleDeg = (rawWheelAngleRad * 180) / Math.PI;
 
@@ -287,13 +303,18 @@ export class HandTrackerService {
     // Draw glowing Virtual Steering Wheel line between hands using raw camera points
     this.drawVirtualSteeringWheel(leftHandCam, rightHandCam, width, height, wheelAngleDeg);
 
-    // Continuous smooth steering mapping (-1.0 left to +1.0 right)
-    const rawContinuousSteer = Math.max(-1.0, Math.min(1.0, wheelAngleDeg / 25.0));
+    // Continuous smooth steering mapping scaled by calibration baseline distance
+    const baseDist = Math.max(0.1, this.calibrationBaselineDistance);
+    const currentDist = Math.max(0.1, handDist);
+    const normRatio = baseDist / currentDist;
+    const steerDivisor = Math.max(16.0, Math.min(36.0, 25.0 * Math.sqrt(normRatio)));
 
-    // Dual-hand average position for throttle
+    const rawContinuousSteer = Math.max(-1.0, Math.min(1.0, wheelAngleDeg / steerDivisor));
+
+    // Dual-hand average position for throttle (0.0 crawl/stop to 1.0 full speed)
     const avgX = (c1.x + c2.x) / 2;
     const avgY = (c1.y + c2.y) / 2;
-    const rawThrottle = Math.max(0.2, Math.min(1.0, 1.0 - (avgY - 0.15) / 0.6));
+    const rawThrottle = Math.max(0.0, Math.min(1.0, 1.0 - (avgY - 0.15) / 0.6));
 
     if (isFirstDetection) {
       this.smoothedThrottle = rawThrottle;
@@ -404,7 +425,7 @@ export class HandTrackerService {
 
     // Hand vertical position for throttle calculation
     const handY = (wrist.y + middleMcp.y) / 2;
-    const rawThrottle = Math.max(0.2, Math.min(1.0, 1.0 - (handY - 0.15) / 0.6));
+    const rawThrottle = Math.max(0.0, Math.min(1.0, 1.0 - (handY - 0.15) / 0.6));
 
     if (isFirstDetection) {
       this.smoothedThrottle = rawThrottle;

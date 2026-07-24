@@ -2,22 +2,33 @@ import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { SlowRoadsEngine } from './game/threeEngine';
 import { WebcamStrip } from './components/WebcamStrip';
 import { MinimalHUD } from './components/MinimalHUD';
+import { StartScreen } from './components/StartScreen';
+import { SettingsPanel } from './components/SettingsPanel';
 import { sound } from './services/audio';
-import { EnvironmentPreset, GestureData, LaneState, PlayerBikeState } from './types';
+import { handTracker } from './services/handTracker';
+import { EnvironmentPreset, GameSettings, GestureData, LaneState, PlayerBikeState } from './types';
 
 export default function App() {
   const threeContainerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SlowRoadsEngine | null>(null);
 
-  // Gameplay & Environment State
+  // Gameplay & Onboarding State
+  const [hasStarted, setHasStarted] = useState<boolean>(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [environment, setEnvironment] = useState<EnvironmentPreset>('sunset');
-  const [cameraPreset, setCameraPreset] = useState<'chase' | 'close' | 'far' | 'cockpit'>('chase');
   const [currentLane, setCurrentLane] = useState<LaneState>('center');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [isTracking, setIsTracking] = useState<boolean>(true);
 
-  // Bike Telemetry & Hand Tracking State
-  const [latestGesture, setLatestGesture] = useState<GestureData | null>(null);
+  // User Settings
+  const [settings, setSettings] = useState<GameSettings>({
+    cameraPreset: 'chase',
+    mirrorVideo: true,
+    steeringSensitivity: 5,
+    environment: 'sunset',
+  });
+
+  // Telemetry & Hand Tracking
   const [bikeState, setBikeState] = useState<PlayerBikeState>({
     currentLane: 'center',
     targetX: 0,
@@ -26,6 +37,9 @@ export default function App() {
     distance: 0,
     timeDriven: 0,
     leanAngle: 0,
+    throttle: 0.7,
+    isOffRoad: false,
+    score: 0,
   });
 
   // Initialize Three.js Engine
@@ -46,24 +60,39 @@ export default function App() {
     };
   }, []);
 
-  // Sync Environment & Camera
+  // Sync Environment & Settings
   const handleEnvironmentChange = (env: EnvironmentPreset) => {
     setEnvironment(env);
+    setSettings((prev) => ({ ...prev, environment: env }));
     if (engineRef.current) {
       engineRef.current.setEnvironment(env);
     }
   };
 
-  const handleCameraPresetChange = (preset: 'chase' | 'close' | 'far' | 'cockpit') => {
-    setCameraPreset(preset);
-    if (engineRef.current) {
-      engineRef.current.setCameraPreset(preset);
-    }
+  const handleUpdateSettings = (newSettings: Partial<GameSettings>) => {
+    setSettings((prev) => {
+      const updated = { ...prev, ...newSettings };
+      if (newSettings.cameraPreset && engineRef.current) {
+        engineRef.current.setCameraPreset(newSettings.cameraPreset);
+      }
+      if (newSettings.environment && engineRef.current) {
+        engineRef.current.setEnvironment(newSettings.environment);
+        setEnvironment(newSettings.environment);
+      }
+      if (newSettings.steeringSensitivity !== undefined) {
+        handTracker.setDebounceThreshold(11 - newSettings.steeringSensitivity);
+      }
+      return updated;
+    });
+  };
+
+  const handleCalibrate = () => {
+    const dist = handTracker.getLastHandDistance();
+    handTracker.setCalibrationBaseline(dist);
   };
 
   // Sync Gesture Data from Top Webcam Strip
   const handleGestureUpdate = useCallback((gesture: GestureData) => {
-    setLatestGesture(gesture);
     if (gesture.detected) {
       const confirmed = gesture.isConfirmed ? gesture.confirmedLane : currentLane;
       setCurrentLane(confirmed);
@@ -110,27 +139,49 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-screen w-screen bg-slate-950 font-sans overflow-hidden select-none">
-      {/* 1. Top Compact Pinned Webcam Strip for Turn Feedback */}
+      {/* 1. Onboarding Start Overlay */}
+      {!hasStarted && (
+        <StartScreen
+          onStart={() => setHasStarted(true)}
+          onCalibrate={handleCalibrate}
+          currentHandDistance={handTracker.getLastHandDistance()}
+          trackingActive={isTracking}
+        />
+      )}
+
+      {/* 2. Top Compact Pinned Webcam Strip for Turn Feedback */}
       <WebcamStrip
         onGesture={handleGestureUpdate}
         currentLane={currentLane}
         isTracking={isTracking}
         onToggleTracking={() => setIsTracking((prev) => !prev)}
+        mirror={settings.mirrorVideo}
       />
 
-      {/* 2. Main Game Viewport - Three.js Canvas */}
+      {/* 3. Main Game Viewport - Three.js Canvas */}
       <div className="relative flex-1 w-full overflow-hidden bg-slate-950">
         <div ref={threeContainerRef} className="w-full h-full block" />
 
-        {/* 3. Minimalist Overlay HUD */}
+        {/* 4. Minimalist Overlay HUD */}
         <MinimalHUD
           bikeState={bikeState}
           environment={environment}
           onEnvironmentChange={handleEnvironmentChange}
           soundEnabled={soundEnabled}
           onToggleSound={handleToggleSound}
+          onOpenSettings={() => setIsSettingsOpen(true)}
         />
       </div>
+
+      {/* 5. Driver Settings Drawer Panel */}
+      <SettingsPanel
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        settings={settings}
+        onUpdateSettings={handleUpdateSettings}
+        soundEnabled={soundEnabled}
+        onToggleSound={handleToggleSound}
+      />
     </div>
   );
 }

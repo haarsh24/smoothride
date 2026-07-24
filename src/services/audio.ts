@@ -22,6 +22,11 @@ class SoundEngine {
   private ambientGain: GainNode | null = null;
   private currentEnvPreset: EnvironmentPreset | null = null;
 
+  // Off-Road Grass Rumble Nodes
+  private rumbleNoiseNode: AudioBufferSourceNode | null = null;
+  private rumbleFilter: BiquadFilterNode | null = null;
+  private rumbleGain: GainNode | null = null;
+
   private isMuted: boolean = false;
 
   private initCtx() {
@@ -149,6 +154,80 @@ class SoundEngine {
     const targetGain = turnIntensity > 0.08 ? turnIntensity * 0.09 : 0.0;
 
     this.tireGain.gain.setTargetAtTime(targetGain, this.ctx.currentTime, 0.06);
+  }
+
+  // --- Off-Road Rumble Sound ---
+  private initRumbleNoise() {
+    if (!this.ctx) return;
+    try {
+      const bufferSize = this.ctx.sampleRate * 2.0;
+      const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+
+      this.rumbleNoiseNode = this.ctx.createBufferSource();
+      this.rumbleNoiseNode.buffer = buffer;
+      this.rumbleNoiseNode.loop = true;
+
+      this.rumbleFilter = this.ctx.createBiquadFilter();
+      this.rumbleFilter.type = 'lowpass';
+      this.rumbleFilter.frequency.setValueAtTime(160, this.ctx.currentTime);
+
+      this.rumbleGain = this.ctx.createGain();
+      this.rumbleGain.gain.setValueAtTime(0, this.ctx.currentTime);
+
+      this.rumbleNoiseNode.connect(this.rumbleFilter);
+      this.rumbleFilter.connect(this.rumbleGain);
+      this.rumbleGain.connect(this.ctx.destination);
+
+      this.rumbleNoiseNode.start();
+    } catch (e) {}
+  }
+
+  public setOffRoadRumble(isOffRoad: boolean) {
+    this.initCtx();
+    if (!this.ctx) return;
+    if (!this.rumbleNoiseNode) this.initRumbleNoise();
+    if (!this.rumbleGain) return;
+
+    const targetVol = isOffRoad && !this.isMuted ? 0.18 : 0.0;
+    this.rumbleGain.gain.setTargetAtTime(targetVol, this.ctx.currentTime, 0.08);
+  }
+
+  // --- Gate Collection Chime Sound ---
+  public playGateChime() {
+    this.initCtx();
+    if (!this.ctx || this.isMuted) return;
+
+    try {
+      const now = this.ctx.currentTime;
+      const osc1 = this.ctx.createOscillator();
+      const osc2 = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+
+      osc1.type = 'sine';
+      osc2.type = 'sine';
+
+      // Crisp musical chime (C5 -> G5 sweep)
+      osc1.frequency.setValueAtTime(523.25, now); // C5
+      osc1.frequency.exponentialRampToValueAtTime(1046.50, now + 0.15); // C6
+      osc2.frequency.setValueAtTime(659.25, now); // E5
+      osc2.frequency.exponentialRampToValueAtTime(1318.51, now + 0.15); // E6
+
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+
+      osc1.connect(gain);
+      osc2.connect(gain);
+      gain.connect(this.ctx.destination);
+
+      osc1.start(now);
+      osc2.start(now);
+      osc1.stop(now + 0.36);
+      osc2.stop(now + 0.36);
+    } catch (e) {}
   }
 
   // --- 3. Slow Soothing Background Theme Ambience ---

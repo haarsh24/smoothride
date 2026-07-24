@@ -14,6 +14,14 @@ export function getRoadAngle(z: number): number {
   return Math.atan2(x2 - x1, 2 * delta);
 }
 
+interface GateData {
+  mesh: THREE.Group;
+  ringMesh?: THREE.Mesh;
+  worldZ: number;
+  lateralOffset: number;
+  collected: boolean;
+}
+
 export class SlowRoadsEngine {
   private container: HTMLElement | null = null;
   private scene: THREE.Scene;
@@ -57,6 +65,8 @@ export class SlowRoadsEngine {
     timeDriven: 0,
     leanAngle: 0,
     throttle: 0.7,
+    isOffRoad: false,
+    score: 0,
   };
 
   private environmentPreset: EnvironmentPreset = 'sunset';
@@ -66,6 +76,8 @@ export class SlowRoadsEngine {
 
   // Lane positions (-1 = Left, 0 = Center, +1 = Right)
   private readonly laneWidth = 3.2; // units apart
+  private readonly roadHalfWidth = 6.0; // 12 units total road width
+  private gates: GateData[] = [];
 
   constructor() {
     // 1. Scene setup
@@ -451,6 +463,68 @@ export class SlowRoadsEngine {
     lineMesh.position.y = 0.07;
     chunkGroup.add(lineMesh);
 
+    // White road edge markings
+    const edgeLineMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
+    [-1, 1].forEach((side) => {
+      const edgeGeo = new THREE.PlaneGeometry(0.25, this.chunkLength, 1, 20);
+      edgeGeo.rotateX(-Math.PI / 2);
+      const ePos = edgeGeo.attributes.position;
+      for (let i = 0; i < ePos.count; i++) {
+        const zVal = ePos.getZ(i);
+        const absZ = startZ + (this.chunkLength / 2 - zVal);
+        const rX = getRoadX(absZ);
+        ePos.setX(i, ePos.getX(i) + rX + side * (this.roadHalfWidth - 0.2));
+      }
+      edgeGeo.computeVertexNormals();
+      const edgeMesh = new THREE.Mesh(edgeGeo, edgeLineMat);
+      edgeMesh.position.y = 0.07;
+      chunkGroup.add(edgeMesh);
+    });
+
+    // Spawn 1-2 Gameplay Gates per chunk
+    const numGates = 2;
+    for (let g = 0; g < numGates; g++) {
+      const gateGroup = new THREE.Group();
+      const pylonMat = new THREE.MeshStandardMaterial({
+        color: 0x06b6d4,
+        emissive: 0x0891b2,
+        emissiveIntensity: 0.8,
+        roughness: 0.2,
+      });
+      const pylonGeo = new THREE.CylinderGeometry(0.18, 0.25, 4.2, 8);
+      const leftPylon = new THREE.Mesh(pylonGeo, pylonMat);
+      leftPylon.position.set(-1.8, 2.1, 0);
+      const rightPylon = new THREE.Mesh(pylonGeo, pylonMat);
+      rightPylon.position.set(1.8, 2.1, 0);
+
+      const archBeamGeo = new THREE.BoxGeometry(4.0, 0.3, 0.3);
+      const archBeam = new THREE.Mesh(archBeamGeo, pylonMat);
+      archBeam.position.set(0, 4.1, 0);
+      gateGroup.add(leftPylon, rightPylon, archBeam);
+
+      const ringGeo = new THREE.TorusGeometry(1.2, 0.08, 8, 16);
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(0, 2.2, 0);
+      gateGroup.add(ring);
+
+      const zOffset = (g + 0.5) * (this.chunkLength / numGates);
+      const gateOffset = (Math.random() - 0.5) * 6.5; // within road bounds
+      const absZ = startZ + zOffset;
+      const rX = getRoadX(absZ);
+
+      gateGroup.position.set(rX + gateOffset, 0, this.chunkLength / 2 - zOffset);
+      chunkGroup.add(gateGroup);
+
+      this.gates.push({
+        mesh: gateGroup,
+        ringMesh: ring,
+        worldZ: absZ,
+        lateralOffset: gateOffset,
+        collected: false,
+      });
+    }
+
     // 2. Terrain Hills Mesh (Rolling low poly landscape left & right)
     const terrainGeo = new THREE.PlaneGeometry(180, this.chunkLength, 20, 14);
     terrainGeo.rotateX(-Math.PI / 2);
@@ -594,9 +668,13 @@ export class SlowRoadsEngine {
   }
 
   private update(dt: number) {
-    // 1. Precision Speed Curve controlled by Hand Throttle
+    // 1. Off-Road State & Precision Speed Curve controlled by Hand Throttle
     this.bikeState.timeDriven += dt;
-    const targetSpeed = 45 + (this.bikeState.throttle ?? 0.7) * 115;
+    const isOffRoad = Math.abs(this.laneOffset) > this.roadHalfWidth;
+    this.bikeState.isOffRoad = isOffRoad;
+
+    const baseTargetSpeed = 15 + (this.bikeState.throttle ?? 0.7) * 145; // 15 km/h idle to ~160 km/h max
+    const targetSpeed = baseTargetSpeed * (isOffRoad ? 0.55 : 1.0); // 45% off-road grass speed penalty
     this.bikeState.speed += (targetSpeed - this.bikeState.speed) * dt * 2.2;
 
     const speedMs = (this.bikeState.speed * 1000) / 3600; // convert km/h to m/s
@@ -661,7 +739,36 @@ export class SlowRoadsEngine {
     // Update Audio Synthesizer
     sound.updateEngine(this.bikeState.speed / 160, this.bikeState.throttle ?? 0.7);
     sound.updateSteeringSound(this.currentSteeringInput * 1.5);
+    sound.setOffRoadRumble(isOffRoad);
     sound.updateAmbientTheme(this.environmentPreset);
+
+    // Gameplay Gates Collection Logic
+    this.gates.forEach((gate) => {
+      if (!gate.collected) {
+        const zDiff = Math.abs(this.worldZ - gate.worldZ);
+        const xDiff = Math.abs(this.laneOffset - gate.lateralOffset);
+        if (zDiff < 2.0 && xDiff < 2.2) {
+          gate.collected = true;
+          this.bikeState.score += 100;
+          const best = parseInt(localStorage.getItem('smoothride_best_score') || '0', 10);
+          if (this.bikeState.score > best) {
+            localStorage.setItem('smoothride_best_score', this.bikeState.score.toString());
+          }
+          sound.playGateChime();
+        }
+      } else {
+        if (gate.mesh.scale.x < 1.8) {
+          gate.mesh.scale.addScalar(dt * 3.0);
+          gate.mesh.position.y += dt * 4.0;
+          if (gate.ringMesh) {
+            (gate.ringMesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 1 - (gate.mesh.scale.x - 1.0));
+            (gate.ringMesh.material as THREE.MeshBasicMaterial).transparent = true;
+          }
+        } else {
+          gate.mesh.visible = false;
+        }
+      }
+    });
 
     // Spin Wheels & Wind Turbines
     this.wheels.forEach((w) => {
@@ -685,12 +792,16 @@ export class SlowRoadsEngine {
     if (firstChunk && (this.worldZ - (firstChunk.userData.startZ + this.chunkLength)) > 20) {
       const lastChunk = this.roadChunks[this.roadChunks.length - 1];
       const newStartZ = lastChunk.userData.startZ + this.chunkLength;
+      
+      // Remove gates from recycled chunk
+      this.gates = this.gates.filter((g) => g.worldZ >= firstChunk.userData.startZ + this.chunkLength);
+
       this.createChunk(newStartZ, firstChunk);
       this.roadChunks.shift();
       this.roadChunks.push(firstChunk);
     }
 
-    // 4. Update Camera position (Smooth third-person chase camera looking down the curved road)
+    // 4. Update Camera position (Smooth third-person chase / cockpit camera looking down road)
     this.updateCamera(dt, totalCarX, totalCarYaw);
 
     // 5. Notify React UI stats
@@ -704,21 +815,42 @@ export class SlowRoadsEngine {
     const aheadRoadX = getRoadX(this.worldZ + lookAheadDist);
     const aheadX = aheadRoadX + this.laneOffset * 0.5;
 
+    let targetCamX = carX;
+    let targetCamY = 3.6;
+    let targetCamZ = 8.5;
+
     if (this.cameraPreset === 'chase') {
-      const targetCamX = carX - Math.sin(carYaw) * 1.2;
-      const targetCamY = 3.6;
-      const targetCamZ = 8.5;
-
-      this.camera.position.x += (targetCamX - this.camera.position.x) * dt * 5.0;
-      this.camera.position.y += (targetCamY - this.camera.position.y) * dt * 5.0;
-      this.camera.position.z += (targetCamZ - this.camera.position.z) * dt * 5.0;
-
-      this.camera.lookAt(aheadX, 1.2, -lookAheadDist);
-    } else if (this.cameraPreset === 'far') {
-      this.camera.position.set(carX * 0.6, 7.0, 16.0);
-      this.camera.lookAt(aheadX, 1.0, -lookAheadDist);
+      targetCamX = carX - Math.sin(carYaw) * 1.2;
+      targetCamY = 3.6;
+      targetCamZ = 8.5;
     } else if (this.cameraPreset === 'close') {
-      this.camera.position.set(carX, 2.5, 5.0);
+      targetCamX = carX;
+      targetCamY = 2.2;
+      targetCamZ = 4.8;
+    } else if (this.cameraPreset === 'far') {
+      targetCamX = carX * 0.6;
+      targetCamY = 7.0;
+      targetCamZ = 16.0;
+    } else if (this.cameraPreset === 'cockpit') {
+      targetCamX = carX;
+      targetCamY = 1.35;
+      targetCamZ = -0.3;
+    }
+
+    // Smooth lerp for all camera presets
+    this.camera.position.x += (targetCamX - this.camera.position.x) * dt * 5.0;
+    this.camera.position.y += (targetCamY - this.camera.position.y) * dt * 5.0;
+    this.camera.position.z += (targetCamZ - this.camera.position.z) * dt * 5.0;
+
+    // Subtle off-road camera shake
+    if (this.bikeState.isOffRoad) {
+      this.camera.position.x += (Math.random() - 0.5) * 0.08;
+      this.camera.position.y += (Math.random() - 0.5) * 0.08;
+    }
+
+    if (this.cameraPreset === 'cockpit') {
+      this.camera.lookAt(aheadRoadX + this.laneOffset, 1.25, -lookAheadDist);
+    } else {
       this.camera.lookAt(aheadX, 1.2, -lookAheadDist);
     }
   }

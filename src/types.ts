@@ -26,20 +26,23 @@ export interface PlayerBikeState {
   currentLane: LaneState;
   targetX: number; // target lateral position (-1.0, 0.0, 1.0)
   currentX: number; // current smooth lerp position
-  speed: number; // km/h (e.g. 80-160 km/h continuous auto-acceleration)
+  speed: number; // km/h continuous auto-acceleration
   distance: number; // km driven
   timeDriven: number; // seconds
   leanAngle: number; // visual tilt during lane transition
   throttle: number; // 0.0 to 1.0 throttle control
+  isOffRoad: boolean; // whether car is outside white road edge markings
+  score: number; // gates collected score
 }
 
 export interface GameSettings {
-  soundEnabled: boolean;
-  musicEnabled: boolean;
-  controlMode: ControlMode;
+  soundEnabled?: boolean;
+  musicEnabled?: boolean;
+  controlMode?: ControlMode;
   environment: EnvironmentPreset;
   cameraPreset: 'chase' | 'close' | 'far' | 'cockpit';
-  mirrorWebcam: boolean;
-  autoAccelerate: boolean;
-  debounceThreshold: number; // 3 to 5 frames
+  mirrorVideo: boolean;
+  steeringSensitivity: number; // 1 to 10 scale
+  autoAccelerate?: boolean;
+  debounceThreshold?: number;
 }

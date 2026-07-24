@@ -8,18 +8,24 @@ interface WebcamStripProps {
   currentLane: LaneState;
   isTracking: boolean;
   onToggleTracking: () => void;
+  mirror?: boolean;
 }
 
 export const WebcamStrip: React.FC<WebcamStripProps> = ({
   onGesture,
   isTracking,
   onToggleTracking,
+  mirror = true,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [gestureData, setGestureData] = useState<GestureData | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
   const [isExpanded, setIsExpanded] = useState<boolean>(false);
+
+  useEffect(() => {
+    handTracker.setMirror(mirror);
+  }, [mirror]);
 
   useEffect(() => {
     let active = true;
@@ -80,7 +86,7 @@ export const WebcamStrip: React.FC<WebcamStripProps> = ({
           ref={canvasRef}
           width={220}
           height={130}
-          className="w-full h-full object-cover transform scale-x-[-1]"
+          className={`w-full h-full object-cover ${mirror ? 'transform scale-x-[-1]' : ''}`}
         />
 
         {!isTracking && (
