@@ -611,34 +611,31 @@ export class SlowRoadsEngine {
     const rackSpeed = 5.0;
     this.currentSteeringInput += (this.targetSteeringInput - this.currentSteeringInput) * Math.min(1.0, dt * rackSpeed);
 
+    // Speed-sensitive steering ratio: reduce steering authority at higher speeds
+    const speedFactor = 1.0 - 0.35 * Math.min(1, this.bikeState.speed / 160);
+
     // Front Wheels turn on their Y-axis immediately on steering input
-    const maxWheelTurnAngle = 0.52; // ~30 degrees max wheel angle
+    const maxWheelTurnAngle = 0.52 * speedFactor; // ~30 degrees max wheel angle scaled by speed
     const frontSteerAngle = -this.currentSteeringInput * maxWheelTurnAngle;
 
     this.frontWheelGroups.forEach((fw) => {
       fw.rotation.y = frontSteerAngle;
     });
 
-    // Road tangent rate at current world position
+    // Target lateral offset relative to road's own centerline
+    // Smoothed toward with fixed response rate — never something the curve can out-run
+    const targetOffset = this.currentSteeringInput * this.laneWidth * 1.6 * speedFactor;
+    this.laneOffset += (targetOffset - this.laneOffset) * Math.min(1.0, dt * 4.0);
+
+    // Soft bounds for grass shoulder (-7.2 to +7.2)
+    const maxRoadWidth = 7.2;
+    this.laneOffset = Math.max(-maxRoadWidth, Math.min(maxRoadWidth, this.laneOffset));
+
+    // Road tangent rate & angle at current world position for body roll and visual yaw
     const roadX1 = getRoadX(this.worldZ - 0.5);
     const roadX2 = getRoadX(this.worldZ + 0.5);
     const roadTangent = (roadX2 - roadX1) / 1.0;
     const roadAngle = getRoadAngle(this.worldZ);
-
-    // Lateral kinematics: Front-wheel turn rate vs road curve drift
-    // Driver steering turns front axle; if driver doesn't steer on a curve, car drifts off road
-    const vehicleTurnVelocity = -this.currentSteeringInput * 11.0; // lateral m/s from front wheels
-    const roadCurveDriftVelocity = roadTangent * speedMs; // rate road moves away from straight heading
-    const netLateralVelocity = vehicleTurnVelocity - roadCurveDriftVelocity;
-
-    this.laneOffset += netLateralVelocity * dt;
-
-    // Soft bounds for grass shoulder (-7.2 to +7.2)
-    const maxRoadWidth = 7.2;
-    if (Math.abs(this.laneOffset) > maxRoadWidth) {
-      // Grass shoulder friction & soft return guidance
-      this.laneOffset = Math.sign(this.laneOffset) * (maxRoadWidth + Math.min(2.0, (Math.abs(this.laneOffset) - maxRoadWidth) * 0.92));
-    }
 
     // Vehicle Body Yaw: Front nose leads the turn direction relative to road angle
     const steerYawLead = -this.currentSteeringInput * 0.28; // ~16 degrees front nose lead

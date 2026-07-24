@@ -13,11 +13,21 @@ export class HandTrackerService {
 
   private mirror: boolean = true;
 
-  // 3-State Gesture debouncing
+  // 3-State Gesture debouncing & Temporal Filters
   private pendingState: HandGestureState = 'center';
   private pendingStateFrames: number = 0;
   private confirmedLane: LaneState = 'center';
   private debounceThresholdFrames: number = 3; // 3-5 frames requirement
+
+  // Temporal Smoothing & Hand Loss Grace Period
+  private missingFrames: number = 0;
+  private readonly missingFrameGraceLimit: number = 12; // ~0.2-0.4s grace period
+  private lastGoodGesture: GestureData | null = null;
+  private wasHandDetected: boolean = false;
+
+  private smoothedWheelAngle: number = 0;
+  private smoothedThrottle: number = 0.7;
+  private readonly wheelSmoothingAlpha: number = 0.25;
 
   public async initialize(): Promise<boolean> {
     try {
@@ -170,7 +180,13 @@ export class HandTrackerService {
       continuousSteer: 0,
     };
 
-    if (results && results.landmarks && results.landmarks.length > 0) {
+    const hasHands = results && results.landmarks && results.landmarks.length > 0;
+
+    if (hasHands) {
+      const isFirstDetection = !this.wasHandDetected;
+      this.wasHandDetected = true;
+      this.missingFrames = 0;
+
       const numHands = results.landmarks.length;
 
       // Draw lightweight skeleton overlay for all detected hands
@@ -180,15 +196,36 @@ export class HandTrackerService {
 
       if (numHands >= 2) {
         // Dual Hand Virtual Steering Wheel Mode
-        gestureData = this.classifyTwoHands(results.landmarks[0], results.landmarks[1], width, height);
+        const h0Label = results.handedness?.[0]?.[0]?.categoryName;
+        const h1Label = results.handedness?.[1]?.[0]?.categoryName;
+        gestureData = this.classifyTwoHands(
+          results.landmarks[0],
+          results.landmarks[1],
+          h0Label,
+          h1Label,
+          width,
+          height,
+          isFirstDetection
+        );
       } else {
         // Single Hand Gesture Mode
         const confidence = results.handedness?.[0]?.[0]?.score || 0.9;
-        gestureData = this.classifyGesture(results.landmarks[0], confidence);
+        gestureData = this.classifyGesture(results.landmarks[0], confidence, isFirstDetection);
       }
+
+      this.lastGoodGesture = gestureData;
     } else {
-      // Reset pending state when hand lost
-      this.pendingStateFrames = 0;
+      this.missingFrames++;
+      if (this.missingFrames <= this.missingFrameGraceLimit && this.lastGoodGesture) {
+        // Hold last good gesture data during brief detection flicker
+        gestureData = {
+          ...this.lastGoodGesture,
+          detected: true,
+        };
+      } else {
+        this.wasHandDetected = false;
+        this.pendingStateFrames = 0;
+      }
     }
 
     this.canvasCtx.restore();
@@ -201,38 +238,69 @@ export class HandTrackerService {
   private classifyTwoHands(
     landmarks1: NormalizedLandmark[],
     landmarks2: NormalizedLandmark[],
+    h1Label: string | undefined,
+    h2Label: string | undefined,
     width: number,
-    height: number
+    height: number,
+    isFirstDetection: boolean
   ): GestureData {
     const c1 = { x: (landmarks1[0].x + landmarks1[9].x) / 2, y: (landmarks1[0].y + landmarks1[9].y) / 2 };
     const c2 = { x: (landmarks2[0].x + landmarks2[9].x) / 2, y: (landmarks2[0].y + landmarks2[9].y) / 2 };
 
-    // Determine left vs right hand in camera space
-    let leftHand = c1.x < c2.x ? c1 : c2;
-    let rightHand = c1.x < c2.x ? c2 : c1;
+    // Determine left vs right hand using MediaPipe handedness labels
+    let leftHandCam = c1;
+    let rightHandCam = c2;
 
-    // Vector from left hand to right hand
-    let dx = rightHand.x - leftHand.x;
-    let dy = rightHand.y - leftHand.y; // positive dy = right hand lower = steering left
-
-    let wheelAngleRad = Math.atan2(dy, dx);
-    let wheelAngleDeg = (wheelAngleRad * 180) / Math.PI;
-
-    if (this.mirror) {
-      wheelAngleDeg = -wheelAngleDeg;
+    if (h1Label === 'Left' && h2Label === 'Right') {
+      leftHandCam = c1;
+      rightHandCam = c2;
+    } else if (h1Label === 'Right' && h2Label === 'Left') {
+      leftHandCam = c2;
+      rightHandCam = c1;
+    } else {
+      // Fallback x-position heuristic in screen space
+      const p1X = this.mirror ? 1.0 - c1.x : c1.x;
+      const p2X = this.mirror ? 1.0 - c2.x : c2.x;
+      leftHandCam = p1X < p2X ? c1 : c2;
+      rightHandCam = p1X < p2X ? c2 : c1;
     }
 
-    // Draw glowing Virtual Steering Wheel line between hands
-    this.drawVirtualSteeringWheel(leftHand, rightHand, width, height, wheelAngleDeg);
+    // Convert hand points to user screen space (0..1)
+    const pLeft = { x: this.mirror ? 1.0 - leftHandCam.x : leftHandCam.x, y: leftHandCam.y };
+    const pRight = { x: this.mirror ? 1.0 - rightHandCam.x : rightHandCam.x, y: rightHandCam.y };
+
+    // Vector from left hand to right hand in screen coordinates
+    const dx = pRight.x - pLeft.x;
+    const dy = pRight.y - pLeft.y; // positive dy = right hand lower = steering right
+
+    const rawWheelAngleRad = Math.atan2(dy, dx);
+    const rawWheelAngleDeg = (rawWheelAngleRad * 180) / Math.PI;
+
+    // Temporal EMA Low-Pass Filter on wheel angle
+    if (isFirstDetection) {
+      this.smoothedWheelAngle = rawWheelAngleDeg;
+    } else {
+      this.smoothedWheelAngle += (rawWheelAngleDeg - this.smoothedWheelAngle) * this.wheelSmoothingAlpha;
+    }
+    const wheelAngleDeg = this.smoothedWheelAngle;
+
+    // Draw glowing Virtual Steering Wheel line between hands using raw camera points
+    this.drawVirtualSteeringWheel(leftHandCam, rightHandCam, width, height, wheelAngleDeg);
 
     // Continuous smooth steering mapping (-1.0 left to +1.0 right)
-    // Turning wheel by 25 degrees gives full lock; gentle turn gives slow smooth turn
     const rawContinuousSteer = Math.max(-1.0, Math.min(1.0, wheelAngleDeg / 25.0));
 
-    // Dual-hand average position
+    // Dual-hand average position for throttle
     const avgX = (c1.x + c2.x) / 2;
     const avgY = (c1.y + c2.y) / 2;
     const rawThrottle = Math.max(0.2, Math.min(1.0, 1.0 - (avgY - 0.15) / 0.6));
+
+    if (isFirstDetection) {
+      this.smoothedThrottle = rawThrottle;
+    } else {
+      this.smoothedThrottle += (rawThrottle - this.smoothedThrottle) * this.wheelSmoothingAlpha;
+    }
+    const throttle = this.smoothedThrottle;
 
     // Discrete lane classifier
     let rawState: HandGestureState = 'center';
@@ -253,7 +321,7 @@ export class HandTrackerService {
       this.confirmedLane = rawState;
     }
 
-    let actionLabel = `Dual-Hand Steering (${Math.round(wheelAngleDeg)}°)`;
+    const actionLabel = `Dual-Hand Steering (${Math.round(wheelAngleDeg)}°)`;
 
     return {
       detected: true,
@@ -267,7 +335,7 @@ export class HandTrackerService {
       frameCount: this.pendingStateFrames,
       handXNormalized: Math.round(avgX * 100) / 100,
       handTiltDeg: Math.round(wheelAngleDeg),
-      throttle: Math.round(rawThrottle * 100) / 100,
+      throttle: Math.round(throttle * 100) / 100,
       continuousSteer: Math.round(rawContinuousSteer * 100) / 100,
     };
   }
@@ -320,7 +388,11 @@ export class HandTrackerService {
     this.canvasCtx.restore();
   }
 
-  private classifyGesture(landmarks: NormalizedLandmark[], confidence: number): GestureData {
+  private classifyGesture(
+    landmarks: NormalizedLandmark[],
+    confidence: number,
+    isFirstDetection: boolean
+  ): GestureData {
     const wrist = landmarks[0];
     const middleMcp = landmarks[9];
 
@@ -330,23 +402,36 @@ export class HandTrackerService {
       handX = 1.0 - handX;
     }
 
-    // Hand vertical position for throttle calculation (raising hand higher = 1.0 full speed, lowering = 0.2 idle)
+    // Hand vertical position for throttle calculation
     const handY = (wrist.y + middleMcp.y) / 2;
     const rawThrottle = Math.max(0.2, Math.min(1.0, 1.0 - (handY - 0.15) / 0.6));
+
+    if (isFirstDetection) {
+      this.smoothedThrottle = rawThrottle;
+    } else {
+      this.smoothedThrottle += (rawThrottle - this.smoothedThrottle) * this.wheelSmoothingAlpha;
+    }
+    const throttle = this.smoothedThrottle;
 
     // Hand tilt angle calculation
     const dx = middleMcp.x - wrist.x;
     const dy = middleMcp.y - wrist.y;
     let angleRad = Math.atan2(dy, dx);
-    let angleDeg = (angleRad * 180) / Math.PI + 90;
+    let rawAngleDeg = (angleRad * 180) / Math.PI + 90;
     if (this.mirror) {
-      angleDeg = -angleDeg;
+      rawAngleDeg = -rawAngleDeg;
     }
+
+    if (isFirstDetection) {
+      this.smoothedWheelAngle = rawAngleDeg;
+    } else {
+      this.smoothedWheelAngle += (rawAngleDeg - this.smoothedWheelAngle) * this.wheelSmoothingAlpha;
+    }
+    const angleDeg = this.smoothedWheelAngle;
 
     // 1. Raw 3-State Gesture Classifier
     let rawState: HandGestureState = 'center';
 
-    // Check hand position OR hand tilt
     if (handX < 0.38 || angleDeg < -12) {
       rawState = 'left';
     } else if (handX > 0.62 || angleDeg > 12) {
@@ -355,7 +440,7 @@ export class HandTrackerService {
       rawState = 'center';
     }
 
-    // 2. Debounce buffer check (require 3-5 consecutive matching frames)
+    // 2. Debounce buffer check
     if (rawState === this.pendingState) {
       this.pendingStateFrames++;
     } else {
@@ -378,8 +463,8 @@ export class HandTrackerService {
     const steeringValue = this.confirmedLane === 'left' ? -1.0 : this.confirmedLane === 'right' ? 1.0 : 0.0;
 
     // Calculate continuous proportional steering angle from hand position & tilt
-    const posSteer = (handX - 0.5) * 2.2; // -1.1 to +1.1
-    const tiltSteer = angleDeg / 30.0; // -1.0 to +1.0
+    const posSteer = (handX - 0.5) * 2.2;
+    const tiltSteer = angleDeg / 30.0;
     const rawContinuousSteer = Math.max(-1.0, Math.min(1.0, posSteer * 0.6 + tiltSteer * 0.4));
 
     return {
@@ -394,7 +479,7 @@ export class HandTrackerService {
       frameCount: this.pendingStateFrames,
       handXNormalized: Math.round(handX * 100) / 100,
       handTiltDeg: Math.round(angleDeg),
-      throttle: Math.round(rawThrottle * 100) / 100,
+      throttle: Math.round(throttle * 100) / 100,
       continuousSteer: Math.round(rawContinuousSteer * 100) / 100,
     };
   }
